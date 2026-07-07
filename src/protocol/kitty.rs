@@ -215,6 +215,13 @@ fn render(
     }
 }
 
+/// Create a kitty escape sequence that deletes the image with the given id
+/// and frees its stored data, wrapped for tmux passthrough when `is_tmux`.
+pub fn delete_image_sequence(id: u32, is_tmux: bool) -> String {
+    let (start, escape, end) = Parser::tmux_start_escape_end(is_tmux);
+    format!("{start}{escape}_Ga=d,d=I,i={id}{escape}\\{end}")
+}
+
 /// Create a kitty escape sequence for transmitting and virtual-placement.
 ///
 /// The image will be transmitted as RGBA in chunks of 4096 bytes.
