@@ -273,6 +273,15 @@ impl Picker {
         self.new_protocol_raw(image, area)
     }
 
+    /// Whether the terminal is behind a tmux session with passthrough,
+    /// as detected from the environment when the `Picker` was created.
+    ///
+    /// Callers that construct protocols directly or emit their own terminal
+    /// escape sequences need this to wrap them for tmux passthrough correctly.
+    pub fn is_tmux(&self) -> bool {
+        self.is_tmux
+    }
+
     /// Returns a new *stateful* protocol for [`crate::StatefulImage`] widgets.
     pub fn new_resize_protocol(&self, image: DynamicImage) -> StatefulProtocol {
         let protocol_type = match self.protocol_type {
