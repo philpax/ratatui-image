@@ -13,7 +13,7 @@ use crate::{
         Protocol, StatefulProtocol, StatefulProtocolType,
         halfblocks::Halfblocks,
         iterm2::Iterm2,
-        kitty::{Kitty, StatefulKitty},
+        kitty::{Kitty, KittyDeleteQueue, StatefulKitty},
         sixel::Sixel,
     },
 };
@@ -51,6 +51,10 @@ pub struct Picker {
     background_color: Option<Rgba<u8>>,
     pub(crate) is_tmux: bool,
     capabilities: Vec<Capability>,
+    /// Shared with every kitty protocol this picker builds, so their images
+    /// are freed on drop. Drained by the render loop via
+    /// [`Picker::take_cleanup_sequences`].
+    cleanup_queue: KittyDeleteQueue,
 }
 
 /// Serde-friendly protocol-type enum for [Picker].
@@ -107,7 +111,9 @@ impl Picker {
         // Detect tmux, and only if positive then take some risky guess for iTerm2 support.
         let (is_tmux, tmux_proto) = detect_tmux_and_outer_protocol_from_env();
 
-        static DEFAULT_PICKER: Picker = Picker {
+        // A runtime local rather than a `static` because `cleanup_queue`
+        // holds an `Arc` and cannot be const-initialized.
+        let default_picker = Picker {
             // This is completely arbitrary. For halfblocks, it doesn't have to be precise
             // since we're not rendering pixels. It should be roughly 1:2 ratio, and some
             // reasonable size.
@@ -116,6 +122,7 @@ impl Picker {
             protocol_type: ProtocolType::Halfblocks,
             is_tmux: false,
             capabilities: Vec::new(),
+            cleanup_queue: KittyDeleteQueue::default(),
         };
 
         let mut options_with_blacklist = options;
@@ -148,15 +155,16 @@ impl Picker {
                         protocol_type,
                         is_tmux,
                         capabilities: caps,
+                        cleanup_queue: KittyDeleteQueue::default(),
                     })
                 } else {
-                    let mut p = DEFAULT_PICKER.clone();
+                    let mut p = default_picker.clone();
                     p.is_tmux = is_tmux;
                     Ok(p)
                 }
             }
             Err(Errors::NoCap | Errors::NoStdinResponse | Errors::NoFontSize) => {
-                let mut p = DEFAULT_PICKER.clone();
+                let mut p = default_picker.clone();
                 p.is_tmux = is_tmux;
                 Ok(p)
             }
@@ -182,6 +190,7 @@ impl Picker {
             protocol_type: ProtocolType::Halfblocks,
             is_tmux,
             capabilities: Vec::new(),
+            cleanup_queue: KittyDeleteQueue::default(),
         }
     }
 
@@ -207,6 +216,7 @@ impl Picker {
             protocol_type,
             is_tmux,
             capabilities: Vec::new(),
+            cleanup_queue: KittyDeleteQueue::default(),
         }
     }
 
@@ -242,14 +252,28 @@ impl Picker {
         match self.protocol_type {
             ProtocolType::Halfblocks => Ok(Protocol::Halfblocks(Halfblocks::new(image, size)?)),
             ProtocolType::Sixel => Ok(Protocol::Sixel(Sixel::new(image, size, self.is_tmux)?)),
-            ProtocolType::Kitty => Ok(Protocol::Kitty(Kitty::new(
+            ProtocolType::Kitty => Ok(Protocol::Kitty(Kitty::new_with_queue(
                 image,
                 size,
                 rand::random(),
                 self.is_tmux,
+                Some(self.cleanup_queue.clone()),
             )?)),
             ProtocolType::Iterm2 => Ok(Protocol::ITerm2(Iterm2::new(image, size, self.is_tmux)?)),
         }
+    }
+
+    /// Takes the escape sequences that this picker's protocols have produced
+    /// outside of rendering and that must be written to the terminal —
+    /// currently deletions for kitty images freed since the last call —
+    /// or `None` if there are none.
+    ///
+    /// A kitty protocol built by this picker frees its transmitted image when
+    /// dropped (once no clone remains). Drain this once per frame after
+    /// dropping any protocols and write the result to the terminal to keep
+    /// the terminal's image store bounded.
+    pub fn take_cleanup_sequences(&self) -> Option<String> {
+        self.cleanup_queue.take()
     }
 
     /// Returns a new protocol for [`crate::Image`] widgets that fits into the given size.

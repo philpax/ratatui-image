@@ -6,8 +6,8 @@
 //! [unicode-placeholders]: https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders
 //! [kitty protocol]: https://sw.kovidgoyal.net/kitty/graphics-protocol
 use std::fmt::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::protocol::UNIT_WIDTH;
 use crate::{Result, picker::cap_parser::Parser};
@@ -18,23 +18,74 @@ use ratatui::{buffer::Buffer, layout::Rect};
 
 use super::{ProtocolTrait, StatefulProtocolTrait};
 
+/// A shared queue of kitty escape sequences that must be written to the
+/// terminal outside of rendering — currently image deletions produced when a
+/// transmitted [`Kitty`] image is dropped. A [`Picker`] owns one and hands
+/// clones to the protocols it builds; the render loop drains it via
+/// [`Picker::take_cleanup_sequences`].
+///
+/// [`Picker`]: crate::picker::Picker
+/// [`Picker::take_cleanup_sequences`]: crate::picker::Picker::take_cleanup_sequences
+#[derive(Clone, Default, Debug)]
+pub(crate) struct KittyDeleteQueue(Arc<Mutex<String>>);
+
+impl KittyDeleteQueue {
+    fn push(&self, sequence: &str) {
+        if let Ok(mut buf) = self.0.lock() {
+            buf.push_str(sequence);
+        }
+    }
+
+    /// Takes the accumulated sequences, or `None` if there are none.
+    pub(crate) fn take(&self) -> Option<String> {
+        let mut buf = self.0.lock().ok()?;
+        (!buf.is_empty()).then(|| std::mem::take(&mut *buf))
+    }
+}
+
+/// Frees a transmitted kitty image from the terminal's store when dropped, by
+/// pushing a delete sequence into the shared queue. Held behind an `Arc` in
+/// [`KittyProtoState`] so that cloning a [`Kitty`] shares one guard and the
+/// image is freed exactly once — when the last clone is dropped, and not
+/// while another clone is still on screen.
+struct KittyImageGuard {
+    id: u32,
+    is_tmux: bool,
+    queue: KittyDeleteQueue,
+}
+
+impl Drop for KittyImageGuard {
+    fn drop(&mut self) {
+        self.queue
+            .push(&delete_image_sequence(self.id, self.is_tmux));
+    }
+}
+
 #[derive(Default, Clone)]
 struct KittyProtoState {
     transmitted: Arc<AtomicBool>,
     transmit_str: Option<String>,
     id: (u32, String, u16), // Full ID, Formatted color ID, ID extra part for diacritic
+    /// Frees the image on last drop, when the protocol was built with a
+    /// delete queue (i.e. via [`Picker`]). `None` for standalone protocols
+    /// built through [`Kitty::new`], which the caller is responsible for.
+    /// Held only for its `Drop`; never read.
+    #[allow(dead_code)]
+    guard: Option<Arc<KittyImageGuard>>,
 }
 
 impl KittyProtoState {
-    fn new(img: &DynamicImage, id: u32, is_tmux: bool) -> Self {
+    fn new(img: &DynamicImage, id: u32, is_tmux: bool, queue: Option<KittyDeleteQueue>) -> Self {
         let transmit_str = transmit_virtual(img, id, is_tmux);
         let [id_extra, id_r, id_g, id_b] = id.to_be_bytes();
         let id_color = format!("\x1b[38;2;{id_r};{id_g};{id_b}m");
         let id_extra = u16::from(id_extra);
+        let guard = queue.map(|queue| Arc::new(KittyImageGuard { id, is_tmux, queue }));
         Self {
             transmitted: Arc::new(AtomicBool::new(false)),
             transmit_str: Some(transmit_str),
             id: (id, id_color, id_extra),
+            guard,
         }
     }
 
@@ -57,8 +108,25 @@ pub struct Kitty {
 }
 
 impl Kitty {
+    /// Creates a kitty protocol. The transmitted image is *not* auto-freed;
+    /// the caller owns its lifetime. Protocols built through [`Picker`] use
+    /// [`Kitty::new_with_queue`] instead so their images are freed on drop.
     pub fn new(image: DynamicImage, size: Size, id: u32, is_tmux: bool) -> Result<Self> {
-        let proto_state = KittyProtoState::new(&image, id, is_tmux);
+        Self::new_with_queue(image, size, id, is_tmux, None)
+    }
+
+    /// Creates a kitty protocol that, when `queue` is `Some`, frees its
+    /// transmitted image on drop by pushing a delete sequence into the queue.
+    /// Lets [`Picker`] keep generic construction while still cleaning up
+    /// images once no clone of the protocol remains.
+    pub(crate) fn new_with_queue(
+        image: DynamicImage,
+        size: Size,
+        id: u32,
+        is_tmux: bool,
+        queue: Option<KittyDeleteQueue>,
+    ) -> Result<Self> {
+        let proto_state = KittyProtoState::new(&image, id, is_tmux, queue);
         Ok(Self { proto_state, size })
     }
 
@@ -129,8 +197,10 @@ impl ProtocolTrait for StatefulKitty {
 impl StatefulProtocolTrait for StatefulKitty {
     fn resize_encode(&mut self, img: DynamicImage, size: Size) -> Result<()> {
         self.size = size;
-        // If resized then we must transmit again.
-        self.proto_state = KittyProtoState::new(&img, self.id.0, self.is_tmux);
+        // If resized then we must transmit again. The stateful protocol
+        // reuses its id across resizes (overwriting in place), so it does not
+        // participate in queue-based auto-freeing.
+        self.proto_state = KittyProtoState::new(&img, self.id.0, self.is_tmux, None);
         Ok(())
     }
 }
